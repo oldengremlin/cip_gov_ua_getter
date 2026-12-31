@@ -20,6 +20,8 @@ import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.WaitUntilState;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Properties;
@@ -39,6 +41,14 @@ import org.slf4j.LoggerFactory;
  * {@link Page}. Контексти створюються лениво й окремо для JSON- і
  * text-запитів, бо вони відрізняються заголовком {@code Accept}.
  * <p>
+ * Сторінка віддається споживачеві вже <b>відкритою на базовому URL</b>
+ * ({@link #getBaseUrl()}), а не порожньою. Це не зручність, а вимога джерела:
+ * анти-бот захист {@code cip.gov.ua} видає сесійні cookie лише при
+ * завантаженні звичайної сторінки сайту, і без них звернення просто
+ * підвішується. Заразом сторінка опиняється на потрібному origin, тож
+ * {@code fetch()} усередині неї йде як same-origin запит справжнього
+ * браузера.
+ * <p>
  * Це <b>не</b> вмикає паралелізм: звернення до {@code cip.gov.ua} лишаються
  * послідовними, з паузами між ними. Клас синхронізований лише щоб захистити
  * лениву ініціалізацію.
@@ -49,9 +59,16 @@ public class BrowserSession implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(BrowserSession.class);
 
+    private static final long NAVIGATION_TIMEOUT_MS_DEFAULT = 30_000;
+    private static final long WARMUP_SETTLE_MS_DEFAULT = 1_500;
+
     private final String userAgent;
-    private final String secChUa;
     private final boolean debug;
+    private final String baseUrl;
+    private final String warmUpUrl;
+    private final double navigationTimeoutMs;
+    private final long warmUpSettleMs;
+    private final String hostResolverRules;
 
     private Playwright playwright;
     private Browser browser;
@@ -69,24 +86,51 @@ public class BrowserSession implements AutoCloseable {
                 "userAgent",
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
         ).trim();
-        this.secChUa = p.getProperty(
-                "secChUa",
-                "\"Chromium\";v=\"129\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"129\""
-        ).trim();
+        this.baseUrl = ConfigUtil.baseUrl(p);
+        this.warmUpUrl = ConfigUtil.warmUpUrl(p);
+        this.navigationTimeoutMs = ConfigUtil.positiveLong(
+                p, "navigation_timeout_ms", NAVIGATION_TIMEOUT_MS_DEFAULT);
+        this.warmUpSettleMs = ConfigUtil.positiveLong(
+                p, "warmup_settle_ms", WARMUP_SETTLE_MS_DEFAULT);
+        this.hostResolverRules = p.getProperty("host_resolver_rules", "").trim();
         launch();
     }
 
     private void launch() {
         this.playwright = Playwright.create();
+
+        // --disable-blink-features=AutomationControlled прибирає найочевиднішу
+        // ознаку керованого браузера. host_resolver_rules — аварійний важіль:
+        // дозволяє прибити конкретний edge-вузол CDN, коли до решти немає
+        // маршруту (наприклад, "MAP cip.gov.ua 23.47.124.137").
+        java.util.List<String> args = new java.util.ArrayList<>(Arrays.asList(
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-blink-features=AutomationControlled"));
+        if (!this.hostResolverRules.isEmpty()) {
+            args.add("--host-resolver-rules=" + this.hostResolverRules);
+            logger.info("Using host resolver rules: {}", this.hostResolverRules);
+        }
+
         this.browser = this.playwright.chromium().launch(new BrowserType.LaunchOptions()
-                .setArgs(Arrays.asList("--no-sandbox", "--disable-setuid-sandbox"))
+                .setArgs(args)
                 .setHeadless(true)
                 .setChannel("chrome"));
         logger.debug("Browser session started");
     }
 
     /**
-     * Нова сторінка в контексті для JSON-запитів (список розпоряджень).
+     * Базовий URL джерела — корінь сайту, на якому відкриваються всі сторінки.
+     *
+     * @return базовий URL із завершальним слешем
+     */
+    public String getBaseUrl() {
+        return this.baseUrl;
+    }
+
+    /**
+     * Нова сторінка в контексті для JSON-запитів (список розпоряджень), уже
+     * відкрита на базовому URL.
      *
      * @return сторінка; закривати обов'язково
      */
@@ -94,11 +138,12 @@ public class BrowserSession implements AutoCloseable {
         if (jsonContext == null) {
             jsonContext = newContext("application/json, text/plain, */*");
         }
-        return jsonContext.newPage();
+        return openOnBase(jsonContext);
     }
 
     /**
-     * Нова сторінка в контексті для text/binary-запитів (вкладення).
+     * Нова сторінка в контексті для text/binary-запитів (вкладення), уже
+     * відкрита на базовому URL.
      *
      * @return сторінка; закривати обов'язково
      */
@@ -106,7 +151,48 @@ public class BrowserSession implements AutoCloseable {
         if (textContext == null) {
             textContext = newContext("text/plain, */*");
         }
-        return textContext.newPage();
+        return openOnBase(textContext);
+    }
+
+    /**
+     * Створює сторінку й відкриває на ній базовий URL.
+     * <p>
+     * Чекаємо лише на {@code DOMCONTENTLOADED}, а не на {@code LOAD}: нам
+     * потрібні cookie й origin, а не повністю відмальована сторінка з усією
+     * периферією. Очікування {@code LOAD} на головній сторінці — зайвий ризик
+     * таймауту там, де робота вже зроблена.
+     * <p>
+     * Пауза після навігації дає анти-бот сенсору виконатися й виставити
+     * cookie. Її тривалість — {@code warmup_settle_ms}.
+     * <p>
+     * Збій прогріву не кидається далі: cookie може не знадобитися, а справжнє
+     * звернення все одно має власні повтори. Але в лог це пишеться — без
+     * такого рядка наступна невдача знову виглядатиме безпричинною.
+     *
+     * @param context контекст, у якому створюється сторінка
+     * @return сторінка, відкрита на базовому URL
+     */
+    private Page openOnBase(BrowserContext context) {
+        Page page = context.newPage();
+        try {
+            Response response = page.navigate(this.warmUpUrl, new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                    .setTimeout(this.navigationTimeoutMs));
+            page.waitForTimeout(this.warmUpSettleMs);
+
+            // Статус перевіряємо явно: навігація, що завершилася кодом 403,
+            // винятку не кидає, і сесія тихо лишилася б без cookie
+            if (response != null && !response.ok()) {
+                logger.warn("Warm-up page {} returned HTTP {} — anti-bot cookies may be missing",
+                        this.warmUpUrl, response.status());
+            } else {
+                logger.debug("Page opened on warm-up URL: {}", this.warmUpUrl);
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Failed to open warm-up URL {} (anti-bot cookies may be missing): {}",
+                    this.warmUpUrl, e.getMessage());
+        }
+        return page;
     }
 
     /**
@@ -120,17 +206,33 @@ public class BrowserSession implements AutoCloseable {
         if (browser == null) {
             throw new IllegalStateException("Browser session is not available (closed or failed to restart)");
         }
+        // Sec-Fetch-Dest / Sec-Fetch-Mode / Sec-Fetch-Site і Sec-Ch-Ua тут
+        // навмисно НЕ задаються. Це заголовки, які браузер мусить виставляти
+        // сам, узгоджено з типом кожного запиту; нав'язані ззовні, вони
+        // ламають fetch() усередині сторінки — Chrome відхиляє такий запит як
+        // net::ERR_INVALID_ARGUMENT, і в JS це видно лише як беззмістовне
+        // «TypeError: Failed to fetch». Для справжнього браузера вони зайві,
+        // а для анти-бот захисту — ще й підозрілі: статичний Sec-Fetch-Site
+        // не збігається з тим, що насправді робить сторінка.
+        //
+        // Accept-Language лишається, і це не косметика: без нього API віддає
+        // HTTP 200 з порожнім масивом і x-total-count: 0 замість переліку.
         BrowserContext context = browser.newContext(new Browser.NewContextOptions()
                 .setUserAgent(this.userAgent)
                 .setLocale("uk-UA")
                 .setExtraHTTPHeaders(Map.of(
                         "Accept", accept,
-                        "Accept-Language", "uk,en-US;q=0.9,en;q=0.8,ru;q=0.7",
-                        "Sec-Ch-Ua", this.secChUa,
-                        "Sec-Fetch-Dest", "empty",
-                        "Sec-Fetch-Mode", "cors",
-                        "Sec-Fetch-Site", "same-origin"
+                        "Accept-Language", "uk,en-US;q=0.9,en;q=0.8,ru;q=0.7"
                 )));
+
+        context.setDefaultTimeout(this.navigationTimeoutMs);
+        context.setDefaultNavigationTimeout(this.navigationTimeoutMs);
+
+        // navigator.webdriver === true — найдешевша ознака, за якою анти-бот
+        // відрізняє керований браузер від справжнього. Прибираємо до того, як
+        // на сторінці виконається будь-який скрипт джерела.
+        context.addInitScript(
+                "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });");
 
         // Блокуємо запити до Google Analytics і Google Tag Manager
         context.route("**/*google-analytics.com/**", route -> {

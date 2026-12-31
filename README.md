@@ -271,7 +271,10 @@ flowchart LR
    blocked_result=blocked.result.txt
    store_prescript_to=./PRESCRIPT
    userAgent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36
-   secChUa="Chromium";v="129", "Not:A-Brand";v="24", "Google Chrome";v="129"
+   # Сторінка, на якій прогрівається сесія браузера (корінь сайту віддає 403)
+   urlWarmUp=https://cip.gov.ua/ua/news
+   navigation_timeout_ms=30000
+   warmup_settle_ms=1500
    urlAggressorServices=https://webportal.nrada.gov.ua/perelik-servisiv-derzhavy-agresora/#perelik
    AggressorServices_SOURCE_DOMAIN=webportal.nrada.gov.ua
    AggressorServices_PRIMARY_PDF_NAME=Perelik.#450.2023.07.06.pdf
@@ -300,13 +303,13 @@ flowchart LR
    - Звичайний режим:
 
      ```bash
-     java -jar target/cip_gov_ua_getter-3.4.3-all.jar
+     java -jar target/cip_gov_ua_getter-3.5.0-all.jar
      ```
 
    - Дебаг-режим:
 
      ```bash
-     java -jar target/cip_gov_ua_getter-3.4.3-all.jar -d
+     java -jar target/cip_gov_ua_getter-3.5.0-all.jar -d
      ```
 
 3. **Результати**:
@@ -366,8 +369,26 @@ store_prescript_to=./PRESCRIPT
 # HTTP User-Agent для запитів (імітує браузер)
 userAgent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36
 
-# Sec-Ch-Ua для JavaScript-запитів (імітує Chrome)
-secChUa="Chromium";v="129", "Not:A-Brand";v="24", "Google Chrome";v="129"
+# Базовий URL джерела. Якщо не задано — виводиться зі схеми й хоста urlArticles
+#urlBase=https://cip.gov.ua/
+
+# Сторінка, на якій «прогрівається» сесія браузера перед зверненням до API.
+# Навмисно не корінь сайту: https://cip.gov.ua/ і /ua віддають 403 (причому
+# закешовану на CDN), а /ua/news — звичайні 200. Прогрів потрібен, бо CDN
+# джерела видає сесійні cookie тільки при завантаженні звичайної сторінки;
+# запит, що приходить одразу на /services/cm/api/…, просто підвисає
+urlWarmUp=https://cip.gov.ua/ua/news
+
+# Таймаут навігації й очікувань Playwright, мс
+navigation_timeout_ms=30000
+
+# Пауза після завантаження сторінки прогріву — щоб анти-бот сенсор
+# встиг виконатися й виставити cookie, мс
+warmup_settle_ms=1500
+
+# Аварійний важіль: прибити резолвінг хоста до конкретного вузла CDN,
+# коли до решти немає маршруту. Формат — як у Chromium
+#host_resolver_rules=MAP cip.gov.ua 23.47.124.137
 
 # URL для парсингу сервісів держави-агресора
 urlAggressorServices=https://webportal.nrada.gov.ua/perelik-servisiv-derzhavy-agresora/#perelik

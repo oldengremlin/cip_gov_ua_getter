@@ -191,9 +191,17 @@ public class Cip_gov_ua_getter {
             CGUGetter cguGetter = new CGUGetter(prop, session);
             JSONArray posts = new ParseCGUArticlesJson(cguGetter.getJsonBody()).getPosts();
 
+            // Порожній перелік — це не «сьогодні нічого не публікували», а
+            // завжди аномалія: розпоряджень у джерелі сотні й меншати вони не
+            // можуть. Саме так виглядає відповідь API, коли воно не розпізнало
+            // Accept-Language: HTTP 200, x-total-count: 0, тіло «[]». Раніше
+            // тут був WARN і тихий return — запуск ішов далі й перезаписував
+            // blocked.result.txt без жодного домену НЦУ. Тому піднімаємо це на
+            // той самий рівень, що й повну відмову отримати перелік.
             if (posts.isEmpty()) {
-                logger.warn("No posts found in JSON response");
-                return;
+                throw new IllegalStateException(
+                        "Received an empty list of prescripts — refusing to continue "
+                        + "with a result that would have no NCU domains at all");
             }
             warnIfTruncated(prop, posts.length());
 

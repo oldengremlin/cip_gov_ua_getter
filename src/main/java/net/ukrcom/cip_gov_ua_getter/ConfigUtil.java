@@ -16,6 +16,8 @@
 package net.ukrcom.cip_gov_ua_getter;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -46,6 +48,19 @@ public final class ConfigUtil {
 
     private static final String DEFAULT_SUBDOMAINS
             = "www,ftp,mail,api,blog,shop,login,admin,web,secure,m,mobile,app,dev,test,m";
+
+    private static final String DEFAULT_BASE_URL = "https://cip.gov.ua/";
+
+    /**
+     * Сторінка, на якій «прогрівається» сесія браузера.
+     * <p>
+     * Навмисно не корінь сайту: {@code https://cip.gov.ua/} і
+     * {@code /ua} віддають 403 (причому закешовану на CDN — у відповіді
+     * {@code cdn-cache: HIT}), тоді як {@code /ua/news} віддає звичайні 200.
+     * Прогрів на корені виглядав би як робочий — виняток не кидається, — але
+     * сесія лишалася б без cookie.
+     */
+    private static final String DEFAULT_WARMUP_PATH = "ua/news";
 
     private static final ConcurrentHashMap<String, String[]> SUBDOMAIN_CACHE = new ConcurrentHashMap<>();
     private static final Set<Path> ENSURED_DIRS = ConcurrentHashMap.newKeySet();
@@ -106,6 +121,58 @@ public final class ConfigUtil {
             throw new RuntimeException("Cannot create directory: " + dir, e);
         }
         return dir;
+    }
+
+    /**
+     * Повертає базовий URL джерела — корінь сайту, на який треба зайти перед
+     * будь-яким зверненням до API.
+     * <p>
+     * Береться з {@code urlBase}, а якщо її не задано — виводиться зі схеми й
+     * хоста {@code urlArticles}. Це потрібно, бо анти-бот захист
+     * {@code cip.gov.ua} видає сесійні cookie лише при завантаженні звичайної
+     * сторінки сайту; запит, що приходить одразу на {@code /services/cm/api/…},
+     * не отримує ні відмови, ні відповіді — з'єднання просто висить.
+     *
+     * @param properties властивості
+     * @return базовий URL із завершальним слешем
+     */
+    public static String baseUrl(Properties properties) {
+        String explicit = properties.getProperty("urlBase", "").trim();
+        if (!explicit.isEmpty()) {
+            return explicit.endsWith("/") ? explicit : explicit + "/";
+        }
+        String articles = properties.getProperty("urlArticles", "").trim();
+        if (!articles.isEmpty()) {
+            try {
+                URI uri = new URI(articles);
+                if (uri.getScheme() != null && uri.getHost() != null) {
+                    return uri.getScheme() + "://" + uri.getHost()
+                            + (uri.getPort() != -1 ? ":" + uri.getPort() : "") + "/";
+                }
+            } catch (URISyntaxException e) {
+                logger.warn("Failed to derive base URL from urlArticles '{}': {}", articles, e.getMessage());
+            }
+        }
+        return DEFAULT_BASE_URL;
+    }
+
+    /**
+     * Повертає URL сторінки, на якій прогрівається сесія браузера.
+     * <p>
+     * Береться з {@code urlWarmUp}, інакше — {@link #baseUrl(Properties)} плюс
+     * {@code ua/news}. Сама сторінка нас не цікавить: потрібні лише cookie
+     * анти-бот захисту й правильний origin, щоб подальший {@code fetch()}
+     * усередині неї був same-origin запитом справжнього браузера.
+     *
+     * @param properties властивості
+     * @return URL сторінки для прогріву
+     */
+    public static String warmUpUrl(Properties properties) {
+        String explicit = properties.getProperty("urlWarmUp", "").trim();
+        if (!explicit.isEmpty()) {
+            return explicit;
+        }
+        return baseUrl(properties) + DEFAULT_WARMUP_PATH;
     }
 
     /**
