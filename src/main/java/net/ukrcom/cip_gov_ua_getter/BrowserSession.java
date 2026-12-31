@@ -95,6 +95,18 @@ public class BrowserSession implements AutoCloseable {
         // Явно задане правило має пріоритет: якщо людина прибила вузол
         // руками, перевіряти щось за неї вже не треба
         String explicitRules = p.getProperty("host_resolver_rules", "").trim();
+        if (!explicitRules.isEmpty()
+                && !p.getProperty("edge_fallback_addresses", "").trim().isEmpty()) {
+            // Обидві властивості разом — майже завжди недогляд: правило
+            // прибиває адресу намертво, тож перевірка досяжності не
+            // виконується взагалі, і коли CDN полагодить свій бік, утиліта
+            // так і ходитиме на вручну прописаний вузол, поки його не
+            // виведуть з експлуатації. Залишати варто лише fallback
+            logger.warn("Both host_resolver_rules and edge_fallback_addresses are set; "
+                    + "the explicit rule wins and no reachability check is performed. "
+                    + "Consider keeping only edge_fallback_addresses, which is verified "
+                    + "and stops being used once DNS returns a reachable address again");
+        }
         this.hostResolverRules = explicitRules.isEmpty()
                 ? orEmpty(EdgeProbe.resolveReachableHost(p, this.baseUrl))
                 : explicitRules;
