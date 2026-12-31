@@ -92,17 +92,26 @@ public class BrowserSession implements AutoCloseable {
                 p, "navigation_timeout_ms", NAVIGATION_TIMEOUT_MS_DEFAULT);
         this.warmUpSettleMs = ConfigUtil.positiveLong(
                 p, "warmup_settle_ms", WARMUP_SETTLE_MS_DEFAULT);
-        this.hostResolverRules = p.getProperty("host_resolver_rules", "").trim();
+        // Явно задане правило має пріоритет: якщо людина прибила вузол
+        // руками, перевіряти щось за неї вже не треба
+        String explicitRules = p.getProperty("host_resolver_rules", "").trim();
+        this.hostResolverRules = explicitRules.isEmpty()
+                ? orEmpty(EdgeProbe.resolveReachableHost(p, this.baseUrl))
+                : explicitRules;
         launch();
+    }
+
+    private static String orEmpty(String value) {
+        return value == null ? "" : value;
     }
 
     private void launch() {
         this.playwright = Playwright.create();
 
         // --disable-blink-features=AutomationControlled прибирає найочевиднішу
-        // ознаку керованого браузера. host_resolver_rules — аварійний важіль:
-        // дозволяє прибити конкретний edge-вузол CDN, коли до решти немає
-        // маршруту (наприклад, "MAP cip.gov.ua 23.47.124.137").
+        // ознаку керованого браузера. --host-resolver-rules прив'язує хост до
+        // досяжного вузла CDN: правило або задане вручну, або знайдене
+        // {@link EdgeProbe} — порожнє, поки все й так працює.
         java.util.List<String> args = new java.util.ArrayList<>(Arrays.asList(
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
