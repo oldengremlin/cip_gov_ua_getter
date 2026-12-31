@@ -303,13 +303,13 @@ flowchart LR
    - Звичайний режим:
 
      ```bash
-     java -jar target/cip_gov_ua_getter-3.5.0-all.jar
+     java -jar target/cip_gov_ua_getter-3.6.0-all.jar
      ```
 
    - Дебаг-режим:
 
      ```bash
-     java -jar target/cip_gov_ua_getter-3.5.0-all.jar -d
+     java -jar target/cip_gov_ua_getter-3.6.0-all.jar -d
      ```
 
 3. **Результати**:
@@ -399,7 +399,14 @@ warmup_settle_ms=1500
 # Коли перша ж адреса робоча, нічого не прив'язується
 edge_probe=true
 edge_probe_timeout_ms=3000
-edge_probe_resolve_attempts=3
+edge_probe_resolve_attempts=5
+
+# Запасні адреси на випадок, коли резолвер уперто віддає лише недосяжну.
+# Перевіряються так само, як і все інше, і йдуть у хід лише тоді, коли жодна
+# адреса з DNS не відповіла. На відміну від host_resolver_rules, нічого не
+# прибивають намертво: щойно CDN полагодить свій бік, резолв знову спрацює
+# першим і цей перелік перестане використовуватися
+#edge_fallback_addresses=23.47.124.146,23.47.124.137
 
 # URL для парсингу сервісів держави-агресора
 urlAggressorServices=https://webportal.nrada.gov.ua/perelik-servisiv-derzhavy-agresora/#perelik

@@ -66,8 +66,19 @@ public final class EdgeProbe {
     private static final Logger logger = LoggerFactory.getLogger(EdgeProbe.class);
 
     private static final long PROBE_TIMEOUT_MS_DEFAULT = 3_000;
-    private static final long RESOLVE_ATTEMPTS_DEFAULT = 3;
-    private static final long RESOLVE_PAUSE_MS = 1_000;
+    private static final long RESOLVE_ATTEMPTS_DEFAULT = 5;
+
+    /**
+     * Пауза між резолвами.
+     * <p>
+     * Має перевищувати TTL запису (у Akamai це близько шести секунд), інакше
+     * всі спроби впруться в кеш резолвера й повернуть ту саму адресу —
+     * тобто будуть просто змарнованим часом. Затримка відчутна лише тоді,
+     * коли перша адреса виявилася недосяжною: у звичайному випадку перевірка
+     * завершується після першого ж резолву.
+     */
+    private static final long RESOLVE_PAUSE_MS = 3_000;
+
     private static final int HTTPS_PORT = 443;
 
     private EdgeProbe() {
@@ -141,10 +152,68 @@ public final class EdgeProbe {
         if (seen.isEmpty()) {
             logger.warn("Edge probe: failed to resolve any address for {}", host);
         } else {
-            logger.warn("Edge probe: none of the {} address(es) of {} answered on port {} "
-                    + "({}) — leaving resolution to the browser",
+            logger.warn("Edge probe: none of the {} address(es) of {} answered on port {} ({})",
                     seen.size(), host, HTTPS_PORT, String.join(", ", unreachable));
         }
+        return fromFallback(properties, host, seen, (int) timeoutMs);
+    }
+
+    /**
+     * Остання спроба: адреси, задані вручну в {@code edge_fallback_addresses}.
+     * <p>
+     * Потрібна там, де резолвер уперто віддає лише недосяжну адресу й
+     * обирати просто нема з чого. У грудні 2026 саме так і було:
+     * {@code getent} і {@code curl} раз за разом отримували
+     * {@code 104.81.60.145}, до якої немає ходу ні через один аплінк, тоді як
+     * {@code 23.47.124.146} відповідала за частки секунди.
+     * <p>
+     * Від {@code host_resolver_rules} це відрізняється тим, що адреса не
+     * прибивається намертво: вона спершу перевіряється, а в хід іде лише тоді,
+     * коли все, що дав DNS, виявилося непрацездатним. Щойно CDN полагодить
+     * свій бік — резолв знову спрацює першим, і запасний перелік просто
+     * перестане використовуватися, нічого не вимагаючи від людини.
+     *
+     * @param properties властивості
+     * @param host ім'я хоста
+     * @param alreadyTried адреси, які вже перевірено
+     * @param timeoutMs таймаут з'єднання
+     * @return правило для {@code --host-resolver-rules} або {@code null}
+     */
+    private static String fromFallback(Properties properties, String host,
+            Set<InetAddress> alreadyTried, int timeoutMs) {
+        String raw = properties.getProperty("edge_fallback_addresses", "").trim();
+        if (raw.isEmpty()) {
+            logger.warn("Edge probe: no edge_fallback_addresses configured for {} — "
+                    + "leaving resolution to the browser", host);
+            return null;
+        }
+
+        for (String candidate : raw.split(",")) {
+            String ip = candidate.trim();
+            if (ip.isEmpty()) {
+                continue;
+            }
+            InetAddress address;
+            try {
+                address = InetAddress.getByName(ip);
+            } catch (UnknownHostException e) {
+                logger.warn("Edge probe: invalid edge_fallback_addresses entry '{}': {}",
+                        ip, e.getMessage());
+                continue;
+            }
+            if (alreadyTried.contains(address)) {
+                continue;
+            }
+            if (isReachable(address, timeoutMs)) {
+                logger.info("Edge probe: pinning {} to fallback address {} — "
+                        + "nothing DNS returned was reachable", host, ip);
+                return "MAP " + host + " " + ip;
+            }
+            logger.warn("Edge probe: fallback address {} for {} is not reachable either", ip, host);
+        }
+
+        logger.warn("Edge probe: no reachable fallback address for {} — "
+                + "leaving resolution to the browser", host);
         return null;
     }
 
