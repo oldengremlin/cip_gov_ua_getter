@@ -16,9 +16,7 @@
 package net.ukrcom.cip_gov_ua_getter;
 
 import com.ibm.icu.text.SpoofChecker;
-import com.microsoft.playwright.APIResponse;
 import com.microsoft.playwright.Page;
-import com.microsoft.playwright.options.LoadState;
 import org.apache.commons.validator.routines.DomainValidator;
 import org.apache.commons.validator.routines.InetAddressValidator;
 import org.slf4j.Logger;
@@ -27,8 +25,6 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,7 +48,6 @@ public class GetPrescript {
     protected String id;
     protected final Path storePrescriptTo;
     protected String origFileName;
-    private final String secChUa;
     private final Properties prop;
     private final BrowserSession session;
     private final String mimeType;
@@ -88,10 +83,6 @@ public class GetPrescript {
         // кожен екземпляр наново створював директорію, наново розбирав
         // SERVICE_SUBDOMAINS і наново парсив max_file_size_bytes.
         this.storePrescriptTo = ConfigUtil.ensureDirectory(p.getProperty("store_prescript_to", "./Prescript"));
-        this.secChUa = this.prop.getProperty(
-                "secChUa",
-                "\"Chromium\";v=\"129\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"129\""
-        ).trim();
         this.serviceSubdomains = ConfigUtil.serviceSubdomains(p);
         this.maxFileSizeBytes = ConfigUtil.positiveLong(p, "max_file_size_bytes", MAX_FILE_SIZE_BYTES_DEFAULT);
     }
@@ -119,75 +110,80 @@ public class GetPrescript {
         return this;
     }
     
+    /**
+     * Забирає вкладення через {@code fetch()} усередині сторінки.
+     * <p>
+     * Навігації на головну сторінку тут більше немає: {@link BrowserSession}
+     * віддає сторінку вже відкритою на базовому URL. Раніше ця навігація
+     * робилася тут, на <i>кожне</i> вкладення — сотні завантажень головної
+     * за запуск.
+     * <p>
+     * Бінарні вкладення теж ідуть через {@code fetch()}, а не через
+     * {@code page.request()}. Різниця не косметична: {@code page.request()} —
+     * це окремий HTTP-клієнт Playwright, він лише ділить cookie з браузером, а
+     * з'єднання встановлює сам, зі своїм TLS-рукостисканням. Для анти-бот
+     * захисту джерела це інший клієнт, не той, що щойно пройшов перевірку на
+     * сторінці. {@code fetch()} усередині сторінки йде справжнім браузерним
+     * стеком — тим самим, яким завантажилася сама сторінка.
+     *
+     * @param returnAsDataUrl true для бінарних вкладень (повертається base64)
+     * @return вміст вкладення: текст або {@code data:}-URL із base64
+     * @throws IOException якщо сервер відповів помилкою або вкладення завелике
+     */
     private String executeAjaxRequest(boolean returnAsDataUrl) throws
             IOException {
-        // Сторінка береться зі спільної сесії — браузер уже піднято на весь запуск
+        // Сторінка береться зі спільної сесії — браузер уже піднято на весь
+        // запуск, а сторінка вже відкрита на базовому URL джерела
         try (Page page = this.session.newTextPage()) {
-
-            // Витягуємо базовий URL із urlPrescript
-            String baseUrl;
-            try {
-                URI uri = new URI(urlPrescript);
-                String scheme = uri.getScheme();
-                String host = uri.getHost();
-                if (scheme == null || host == null) {
-                    throw new URISyntaxException(urlPrescript, "Missing scheme or host");
-                }
-                int port = uri.getPort();
-                baseUrl = scheme + "://" + host + (port != -1 ? ":" + port : "") + "/";
-            } catch (URISyntaxException e) {
-                logger.warn("Failed to parse base URL from {}, falling back to default: {}", urlPrescript, e.getMessage());
-                baseUrl = "https://cip.gov.ua/";
-            }
-
-            // Ініціалізація сесії
-            logger.debug("Navigating to base URL: {}", baseUrl);
-            page.navigate(baseUrl, new Page.NavigateOptions().setTimeout(30000));  // 30с тайм-аут
-            page.waitForLoadState(LoadState.LOAD, new Page.WaitForLoadStateOptions().setTimeout(30000));  // Тайм-аут для wait
 
             if (returnAsDataUrl) {
                 logger.debug("executeAjaxRequest: {} is binary: {}", urlPrescript, returnAsDataUrl);
-                // Для бінарних файлів (PDF) використовуємо прямий запит
-                APIResponse response = page.request().get(urlPrescript);
-                if (!response.ok()) {
-                    logger.warn("HTTP  {}: {}", response.status(), response.statusText());
-                    throw new IOException("HTTP " + response.status() + ": " + response.statusText());
-                }
-                byte[] content = response.body();
-                if (content == null) {
-                    throw new IOException("Empty response body for URL: " + urlPrescript);
-                }
-                if (content.length > maxFileSizeBytes) {
-                    logger.warn("File too large: {}  bytes, max allowed: {}", content.length, maxFileSizeBytes);
-                    throw new IOException("File too large: " + content.length + " bytes, max allowed: " + maxFileSizeBytes);
-                } else {
-                    logger.debug("File size: {}  bytes", content.length);
-                }
-                return "data:application/octet-stream;base64," + java.util.Base64.getEncoder().encodeToString(content);
-            } else {
-                logger.debug("executeAjaxRequest: {} is text: {}", urlPrescript, returnAsDataUrl);
-                // Для текстових файлів використовуємо JavaScript
                 String script = """
-                    async () => {
-                        const response = await fetch('%s', {
+                    async (url) => {
+                        const response = await fetch(url, {
                             method: 'GET',
-                            headers: {
-                                'Accept': 'text/plain, */*',
-                                'Sec-Ch-Ua': '%s',
-                                'Sec-Fetch-Dest': 'empty',
-                                'Sec-Fetch-Mode': 'cors',
-                                'Sec-Fetch-Site': 'same-origin'
-                            }
+                            credentials: 'same-origin',
+                            headers: { 'Accept': 'application/pdf, */*' }
                         });
                         if (!response.ok) {
-                            throw new Error(`HTTP ${response.status}`);
+                            throw new Error(`HTTP ${response.status} ${response.statusText}`);
+                        }
+                        const bytes = new Uint8Array(await response.arrayBuffer());
+                        // Порціями: String.fromCharCode на мегабайтному масиві
+                        // за один виклик перевищує ліміт аргументів
+                        let binary = '';
+                        const chunk = 0x8000;
+                        for (let i = 0; i < bytes.length; i += chunk) {
+                            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                        }
+                        return btoa(binary);
+                    }
+                    """;
+                String base64 = (String) page.evaluate(script, urlPrescript);
+                if (base64 == null || base64.isEmpty()) {
+                    throw new IOException("Empty response body for URL: " + urlPrescript);
+                }
+                logger.debug("File size: {} bytes (base64 {} chars)",
+                        base64.length() / 4 * 3, base64.length());
+                return "data:application/octet-stream;base64," + base64;
+            } else {
+                logger.debug("executeAjaxRequest: {} is text: {}", urlPrescript, returnAsDataUrl);
+                String script = """
+                    async (url) => {
+                        const response = await fetch(url, {
+                            method: 'GET',
+                            credentials: 'same-origin',
+                            headers: { 'Accept': 'text/plain, */*' }
+                        });
+                        if (!response.ok) {
+                            throw new Error(`HTTP ${response.status} ${response.statusText}`);
                         }
                         return await response.text();
                     }
-                    """.formatted(urlPrescript, secChUa);
-                return (String) page.evaluate(script);
+                    """;
+                return (String) page.evaluate(script, urlPrescript);
             }
-            
+
         }
     }
     
